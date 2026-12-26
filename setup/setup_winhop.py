@@ -16,7 +16,10 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
+import urllib.request
 import winreg
 from pathlib import Path
 
@@ -36,6 +39,9 @@ DESKTOP = Path(os.environ.get("USERPROFILE", Path.home())) / "Desktop"
 STATE_DIR = LOCAL / "winhop"
 
 CREATE_NO_WINDOW = 0x08000000
+
+WEBVIEW2_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+WEBVIEW2_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 
 
 def payload() -> Path:
@@ -73,22 +79,95 @@ def kill_app() -> None:
     subprocess.run(["taskkill", "/IM", EXE_NAME, "/F"], creationflags=CREATE_NO_WINDOW, capture_output=True)
 
 
-def install(desktop_shortcut: bool, start_menu: bool) -> list[str]:
+def webview2_installed() -> bool:
+    """True when Microsoft Edge WebView2 Runtime is installed (per-machine or per-user)."""
+    keys = (
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_GUID}"),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_GUID}"),
+        (winreg.HKEY_CURRENT_USER, rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_GUID}"),
+    )
+    for hive, subkey in keys:
+        try:
+            with winreg.OpenKey(hive, subkey) as k:
+                val, _ = winreg.QueryValueEx(k, "pv")
+                if val and str(val).strip() not in ("0.0.0.0", "0"):
+                    return True
+        except OSError:
+            continue
+    # Runtime present without the EdgeUpdate key (offline/fixed-version installs).
+    for base in (os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                 os.environ.get("ProgramFiles", r"C:\Program Files")):
+        try:
+            app = Path(base) / "Microsoft" / "EdgeWebView" / "Application"
+            if app.is_dir() and any(c.is_dir() and (c / "msedgewebview2.exe").is_file() for c in app.iterdir()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def install_webview2(report=None) -> bool:
+    """Download the official Evergreen Bootstrapper and install WebView2 silently.
+
+    Runs unelevated on purpose: the bootstrapper then installs per-user, so winhop's no-UAC
+    installer stays UAC-free. Returns True when the runtime is detected afterwards.
+    """
+    if webview2_installed():
+        return True
+    exe = Path(tempfile.gettempdir()) / "MicrosoftEdgeWebView2Setup.exe"
+    try:
+        if report:
+            report("Downloading Microsoft Edge WebView2 Runtime…")
+        req = urllib.request.Request(WEBVIEW2_URL, headers={"User-Agent": "winhop-setup"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(exe, "wb") as f:
+            shutil.copyfileobj(r, f)
+        if not exe.is_file() or exe.stat().st_size < 500_000:
+            raise RuntimeError("the downloaded bootstrapper looks incomplete")
+        if report:
+            report("Installing Microsoft Edge WebView2 Runtime…")
+        res = subprocess.run([str(exe), "/silent", "/install"], timeout=600,
+                             creationflags=CREATE_NO_WINDOW, capture_output=True)
+        for _ in range(30):
+            if webview2_installed():
+                return True
+            time.sleep(0.5)
+        raise RuntimeError(f"installer exited with code {res.returncode}")
+    except Exception as exc:
+        print(f"WebView2 install failed: {exc}", file=sys.stderr)
+        if report:
+            report("WebView2 install failed — download: https://aka.ms/webview2")
+        return False
+    finally:
+        try:
+            exe.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def install(desktop_shortcut: bool, start_menu: bool, on_step=None) -> list[str]:
     steps: list[str] = []
 
-    steps.append("Stopping a running copy…")
+    def step(msg: str) -> None:
+        steps.append(msg)
+        if on_step:
+            try:
+                on_step(msg)
+            except Exception:
+                pass
+
+    step("Stopping a running copy…")
     kill_app()
 
-    steps.append(f"Creating {INSTALL_DIR}")
+    step(f"Creating {INSTALL_DIR}")
     INSTALL_DIR.mkdir(parents=True, exist_ok=True)
 
-    steps.append("Copying winhop.exe")
+    step("Copying winhop.exe")
     src = payload()
     tmp = TARGET.with_suffix(".new")
     shutil.copy2(src, tmp)
     tmp.replace(TARGET)
 
-    steps.append("Copying the uninstaller")
+    step("Copying the uninstaller")
     uninst_src = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "winhop-uninstall.exe"
     if uninst_src.is_file():
         try:
@@ -99,19 +178,19 @@ def install(desktop_shortcut: bool, start_menu: bool) -> list[str]:
             pass
 
     if start_menu:
-        steps.append("Start Menu shortcut")
+        step("Start Menu shortcut")
         make_shortcut(START_MENU / "winhop.lnk")
     else:
         for p in (START_MENU / "winhop.lnk",):
             p.unlink(missing_ok=True)
 
     if desktop_shortcut:
-        steps.append("Desktop shortcut")
+        step("Desktop shortcut")
         make_shortcut(DESKTOP / "winhop.lnk")
     else:
         (DESKTOP / "winhop.lnk").unlink(missing_ok=True)
 
-    steps.append("Registering the uninstaller")
+    step("Registering the uninstaller")
     size_kb = int(TARGET.stat().st_size / 1024) if TARGET.is_file() else 0
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINST_KEY) as k:
         winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, f"winhop {APP_VERSION}")
@@ -126,7 +205,12 @@ def install(desktop_shortcut: bool, start_menu: bool) -> list[str]:
         if size_kb:
             winreg.SetValueEx(k, "EstimatedSize", 0, winreg.REG_DWORD, size_kb)
 
-    steps.append("Done")
+    if not webview2_installed():
+        step("Microsoft Edge WebView2 Runtime not found — installing it…")
+        if install_webview2(step):
+            step("Microsoft Edge WebView2 Runtime installed")
+
+    step("Done")
     return steps
 
 
@@ -239,9 +323,9 @@ def gui() -> int:
     def set_status(text: str) -> None:
         status.configure(text=text)
 
-    def finish_ok() -> None:
+    def finish_ok(warning: str = "") -> None:
         bar.configure(value=100)
-        set_status("Installed. winhop is starting.")
+        set_status(warning or "Installed. winhop is starting.")
         go.configure(text="Open winhop", state="normal", command=lambda: subprocess.Popen([str(TARGET)]))
         go.pack_forget()
         quit_btn = tk.Button(row, text="Close", command=root.destroy, bg=PANEL, fg=TEXT, bd=0,
@@ -255,13 +339,13 @@ def gui() -> int:
 
     def worker() -> None:
         try:
-            steps = install(desktop_shortcut=desktop.get(), start_menu=startmenu.get())
-            for i, step in enumerate(steps, 1):
-                root.after(0, set_status, step)
-                root.after(0, bar.configure, {"value": i * (100 / len(steps))})
-                import time
-                time.sleep(0.15)
-            root.after(0, finish_ok)
+            def on_step(msg: str) -> None:
+                root.after(0, set_status, msg)
+
+            steps = install(desktop_shortcut=desktop.get(), start_menu=startmenu.get(), on_step=on_step)
+            warning = next((s for s in steps if s.startswith("WebView2 install failed")), "")
+            root.after(0, bar.configure, {"value": 100})
+            root.after(0, finish_ok, warning)
         except Exception as exc:
             root.after(0, set_status, f"Install failed: {exc}")
 

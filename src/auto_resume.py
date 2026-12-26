@@ -233,12 +233,17 @@ def _stop_stale_continue(oc: str, session_id: str = "") -> None:
     """End our earlier 'continue' processes: the one for this session (it would pile up) and any old one."""
     try:
         import psutil
-        exe_name = Path(oc).name.lower()
+        # The CLI is launched as the resolved .exe while `oc` may be the .cmd shim: match both names.
+        exe_names = {Path(oc).name.lower()}
+        try:
+            exe_names.add(Path(_continue_command(oc, [])[0]).name.lower())
+        except Exception:
+            pass
         now = time.time()
         for p in psutil.process_iter(["name", "cmdline", "create_time"]):
             try:
                 cmd = p.info.get("cmdline") or []
-                if (p.info.get("name") or "").lower() != exe_name or "run" not in cmd or cmd[-1:] != ["continue"]:
+                if (p.info.get("name") or "").lower() not in exe_names or "run" not in cmd or cmd[-1:] != ["continue"]:
                     continue
                 old = now - float(p.info.get("create_time") or now) > _CONTINUE_MAX_AGE
                 if old or (session_id and session_id in cmd):
@@ -265,6 +270,54 @@ def _run_env() -> dict:
     return env
 
 
+def session_exists(sid: str) -> bool:
+    """True only when the chat really exists in OpenCode's database.
+
+    OpenCode 2.3's `run --session <id>` treats an unknown id as "create a new session", so sending
+    'continue' for a stale id opens a brand-new chat every time. Only existing chats may be resumed.
+    """
+    db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+    if not sid or not db_path.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=3.0)
+        try:
+            row = conn.execute("SELECT 1 FROM session_v2 WHERE id = ? LIMIT 1", (sid,)).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def _continue_command(oc: str, args: list[str]) -> list[str]:
+    """Command for `opencode ...`, skipping the npm .cmd shim when the real exe sits next to it.
+
+    Launching the .cmd shim goes through cmd.exe, which pops a visible console window for every
+    'continue'. The real exe runs with CREATE_NO_WINDOW and never shows a window.
+    """
+    p = Path(oc)
+    if p.suffix.lower() in (".cmd", ".bat"):
+        for rel in (("node_modules", "@opencode", "cli", "bin", "opencode.exe"),
+                    ("node_modules", "@opencode", "cli-windows-x64", "bin", "opencode.exe")):
+            exe = p.parent.joinpath(*rel)
+            if exe.is_file():
+                return [str(exe), *args]
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(p), *args]
+    return [oc, *args]
+
+
+def _spawn_continue(oc: str, args: list[str], cwd, env: dict) -> subprocess.Popen:
+    """Start OpenCode with no console window (CREATE_NO_WINDOW only; DETACHED makes cmd pop one)."""
+    kwargs = {"cwd": cwd, "close_fds": True, "env": env,
+              "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(_continue_command(oc, args), **kwargs)
+
+
 def resume_sessions(session_ids: list[str]) -> tuple[int, list[str]]:
     """Send 'continue' to each listed session through OpenCode's background service.
 
@@ -276,16 +329,14 @@ def resume_sessions(session_ids: list[str]) -> tuple[int, list[str]]:
         return 0, ["OpenCode CLI not found"]
     sent, notes = 0, []
     for sid in dict.fromkeys(s for s in session_ids if s):  # unique, keep order
+        if not session_exists(sid):
+            notes.append(f"{sid[:12]}…: skipped, chat no longer exists")
+            continue
         directory = _session_directory(sid)
         cwd = directory if (directory and os.path.isdir(directory)) else None
         _stop_stale_continue(oc, sid)
         try:
-            kwargs = {"cwd": cwd, "close_fds": True, "env": _run_env()}
-            if sys.platform == "win32":
-                kwargs["creationflags"] = 0x08000000 | 0x00000008
-            else:
-                kwargs["start_new_session"] = True
-            subprocess.Popen([oc, "run", "--session", sid, "continue"], **kwargs)
+            _spawn_continue(oc, ["run", "--session", sid, "continue"], cwd, _run_env())
             sent += 1
         except Exception as exc:
             notes.append(f"{sid[:12]}…: {exc}")
@@ -309,7 +360,9 @@ def resume_active_session(session_ids: list[str] | None = None) -> tuple[bool, s
         details.extend(notes)
         if sent:
             return True, " ✓ ".join(details)
-        # nothing could be sent that way: fall through to the old behaviour
+        # Never fall back to "latest chat" when a specific list was given: those ids are stale and
+        # 'continue' on an unknown/other chat is exactly what opened stray new chats.
+        return False, " ✓ ".join(details)
 
     oc = find_opencode_cli()
     sess = get_latest_session_info()
@@ -322,24 +375,14 @@ def resume_active_session(session_ids: list[str] | None = None) -> tuple[bool, s
         cwd = directory if (directory and os.path.isdir(directory)) else None
         _stop_stale_continue(oc, sess_id)
         try:
-            kwargs = {"cwd": cwd, "close_fds": True, "env": _run_env()}
-            if sys.platform == "win32":
-                kwargs["creationflags"] = 0x08000000 | 0x00000008
-            else:
-                kwargs["start_new_session"] = True
-            subprocess.Popen(cmd, **kwargs)
+            _spawn_continue(oc, ["run", "--session", sess_id, "continue"], cwd, _run_env())
             cli_dispatched = True
             details.append(f"dispatched CLI resume to session {sess_id[:8]}... ({title or 'active'})")
         except Exception as exc:
             details.append(f"CLI resume attempt failed: {exc}")
     elif oc:
         try:
-            kwargs = {"close_fds": True, "env": _run_env()}
-            if sys.platform == "win32":
-                kwargs["creationflags"] = 0x08000000 | 0x00000008
-            else:
-                kwargs["start_new_session"] = True
-            subprocess.Popen([oc, "run", "--continue", "continue"], **kwargs)
+            _spawn_continue(oc, ["run", "--continue", "continue"], None, _run_env())
             cli_dispatched = True
             details.append("dispatched generic CLI continue")
         except Exception:

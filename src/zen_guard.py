@@ -145,7 +145,8 @@ def _stuck_sessions(max_age: int = STUCK_LOOKBACK, min_age: int = 0) -> list[str
                 "    SELECT DISTINCT session_id FROM session_message WHERE type = 'idle' AND time_created >= ?"
                 "  ) GROUP BY session_id"
                 ") last ON m.session_id = last.session_id AND m.seq = last.s"
-                " WHERE m.type = 'idle' AND m.time_created >= ? AND m.time_created <= ?",
+                " WHERE m.type = 'idle' AND m.time_created >= ? AND m.time_created <= ?"
+                " AND EXISTS (SELECT 1 FROM session_v2 s WHERE s.id = m.session_id)",
                 ((time.time() - max_age) * 1000, (time.time() - max_age) * 1000,
                  (time.time() - min_age) * 1000)).fetchall()
         finally:
@@ -217,19 +218,28 @@ def _dispatch_auto_resume(state: dict) -> None:
     the next new IP.
     """
     try:
-        from auto_resume import resume_active_session, is_auto_resume_enabled, clear_opencode_free_limit
+        from auto_resume import resume_active_session, is_auto_resume_enabled, clear_opencode_free_limit, session_exists
 
         # Always clear client-side free-limit locks immediately upon rotation
         clear_opencode_free_limit()
 
         pending = state.get("pending") or {}
+        # Drop chats that no longer exist: `opencode run --session <unknown id>` CREATES a new session
+        # instead of continuing one (OpenCode 2.3), so dead ids were spawning an empty chat per try.
+        dead = [sid for sid in list(pending) if not session_exists(sid)]
+        for sid in dead:
+            pending.pop(sid, None)
+        if dead:
+            append_log(GUARD_LOG_FILE, f"dropped {len(dead)} queued chat(s) that no longer exist")
+            _save_state(state)
+
         waiting = _resumable(state)
         # newest first: the chat the user was last working in gets the free messages
         waiting.sort(key=lambda sid: float(pending.get(sid, 0) or 0), reverse=True)
         sids = waiting[:RESUME_PER_IP_MAX]
-        if is_auto_resume_enabled():
+        if is_auto_resume_enabled() and sids:
             time.sleep(3.0)  # the proxy closes OpenCode's old tunnels within ~2 s of the IP change
-            ok, res_msg = resume_active_session(sids or None)
+            ok, res_msg = resume_active_session(sids)
             left = len(waiting) - len(sids)
             note = f" — {left} more chat(s) wait for the next new IP" if left > 0 else ""
             append_log(GUARD_LOG_FILE, f"[auto-resume] Limit bypassed -> {res_msg}{note}")

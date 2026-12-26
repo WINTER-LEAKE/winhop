@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>winhop notice</title>
+<script>window.__winhopNotice = /*NOTICE_PAYLOAD*/null;</script>
 <!--
   winhop notification popup.
 
@@ -420,6 +421,8 @@
   };
   window.showNotice = showNotice;
   window.closeNotice = closeNotice;
+  // The Python side embeds the payload in the page, so the card renders even if evaluate_js/loaded never fires.
+  if (window.__winhopNotice) { showNotice(window.__winhopNotice); window.__winhopNotice = null; }
 </script>
 </body>
 </html>

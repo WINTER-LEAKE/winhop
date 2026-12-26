@@ -441,7 +441,8 @@ class _NoticeApi:
     def notice_action(self, _id: Any = None) -> None:
         self._popups._on_action(self._nid)
 
-    def notice_close(self) -> None:
+    def notice_close(self, _id: Any = None) -> None:
+        # notify.html passes the notice id, like notice_action/notice_body.
         self._popups._close(self._nid)
 
     def notice_body(self, _id: Any = None) -> None:
@@ -483,26 +484,26 @@ class NoticePopups:
             w, h = int(self.WIDTH * scale), int(self.HEIGHT * scale)
             x, y = right - w - int(self.MARGIN * scale), bottom - h - int(self.MARGIN * scale)
             title_tag = f"winhop notice {nid}"
+            payload = json.dumps({"kind": kind, "title": title, "body": body, "action_label": action_label,
+                                  "lang": ui_lang()}).replace("</", "<\\/")
+            template = path.read_text(encoding="utf-8")
+            if "/*NOTICE_PAYLOAD*/null" not in template:
+                append_log(TRAY_LOG, "custom notice failed, using native: notify.html has no payload slot")
+                return False
             win = webview.create_window(
-                title_tag, html=path.read_text(encoding="utf-8"), js_api=_NoticeApi(self, nid),
+                title_tag, html=template.replace("/*NOTICE_PAYLOAD*/null", payload, 1), js_api=_NoticeApi(self, nid),
                 width=self.WIDTH, height=self.HEIGHT, x=int(x / scale), y=int(y / scale),
                 frameless=True, easy_drag=False, resizable=False, on_top=True, focus=False,
                 shadow=False, transparent=False, background_color="#1f2125",
             )
-            payload = json.dumps({"kind": kind, "title": title, "body": body, "action_label": action_label,
-                                  "lang": ui_lang()})
 
             def _shown() -> None:
                 _make_noactivate_toolwindow(title_tag, (x, y, w, h))
-                try:
-                    win.evaluate_js(f"window.showNotice && window.showNotice({payload})")
-                except Exception:
-                    pass
 
             win.events.loaded += _shown
             with self._lock:
                 self._open[nid] = (win, action, body_action or "open")
-            threading.Timer(self.LIFETIME, lambda: self._close(nid)).start()
+            threading.Timer(self.LIFETIME, self._close, args=(nid,)).start()
             return True
         except Exception as exc:
             append_log(TRAY_LOG, f"custom notice failed, using native: {exc}")
@@ -511,11 +512,15 @@ class NoticePopups:
     def _close(self, nid: int) -> None:
         with self._lock:
             item = self._open.pop(nid, None)
-        if item:
-            try:
-                item[0].destroy()
-            except Exception:
-                pass
+        if not item:
+            return
+        try:
+            item[0].destroy()
+        except Exception as exc:
+            append_log(TRAY_LOG, f"notice {nid} destroy failed: {exc}")
+        # A destroy issued while the shell/GPU is recovering can be dropped, stranding an empty dark
+        # card on screen. Close the native window directly if it is still there.
+        _post_close_window(f"winhop notice {nid}")
 
     def _on_action(self, nid: int, body: bool = False) -> None:
         with self._lock:
@@ -545,6 +550,19 @@ def _dpi_scale() -> float:
         return _U32.GetDpiForSystem() / 96.0
     except Exception:
         return 1.0
+
+
+def _post_close_window(title: str) -> None:
+    """Post WM_CLOSE to a top-level window by title; no-op if it is already gone."""
+    try:
+        find = _U32.FindWindowW
+        find.restype = ctypes.c_void_p
+        find.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        hwnd = find(None, title)
+        if hwnd:
+            _U32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)  # WM_CLOSE
+    except Exception as exc:
+        append_log(TRAY_LOG, f"closing window {title!r} failed: {exc}")
 
 
 def _make_noactivate_toolwindow(title: str, rect: tuple[int, int, int, int] | None = None) -> None:

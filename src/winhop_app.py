@@ -3604,16 +3604,17 @@ def _run_cli_mode(argv: list[str]) -> int | None:
 
 
 def _is_webview2_available() -> bool:
-    """Check registry for installed Microsoft Edge WebView2 Runtime or Edge Canary/Beta/Dev."""
+    """True only when Microsoft Edge WebView2 Runtime itself is installed.
+
+    Edge Stable/Beta/Dev keys are not enough: a fresh Windows can have Edge but no WebView2 runtime,
+    and pywebview then opens a black window instead of reaching the install prompt.
+    """
     try:
         import winreg
         keys = (
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
             (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}"),
-            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}"),
         )
         for hive, subkey in keys:
             try:
@@ -3625,6 +3626,15 @@ def _is_webview2_available() -> bool:
                 continue
     except Exception:
         pass
+    # Runtime present without the EdgeUpdate key (offline/fixed-version installs).
+    for base in (os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                 os.environ.get("ProgramFiles", r"C:\Program Files")):
+        try:
+            app = Path(base) / "Microsoft" / "EdgeWebView" / "Application"
+            if app.is_dir() and any(c.is_dir() and (c / "msedgewebview2.exe").is_file() for c in app.iterdir()):
+                return True
+        except Exception:
+            continue
     return False
 
 
